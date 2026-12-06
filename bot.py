@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import io
 import logging
 import os
@@ -6,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import urllib.request
 from aiohttp import web
 import soundfile as sf
 import torch
@@ -18,16 +20,17 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
-from silero import silero_tts
 
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", 8080))
 DB_PATH = os.getenv("DB_PATH", "tts_users.db")
-SILERO_SPEAKER_MODEL = os.getenv("SILERO_MODEL", "v5_ru")
+MODEL_PATH = "v4_ru.pt"
+MODEL_URL = "https://models.silero.ai/models/tts/ru/v4_ru.pt"
+
 SAMPLE_RATE = 48000
-MAX_CHUNK_LEN = 900  # Silero лучше всего отрабатывает куски до ~800-1000 символов
+MAX_CHUNK_LEN = 800
 
 SPEAKERS: dict[str, str] = {
     "aidar": "🎙 Айдар (М)",
@@ -55,6 +58,7 @@ DEFAULT_SETTINGS = {
 
 user_pages: dict[int, int] = {}
 tts_model = None
+model_loading_error = None
 has_ffmpeg = shutil.which("ffmpeg") is not None
 
 router = Router()
@@ -187,33 +191,52 @@ def get_controls_keyboard(settings: dict, page: int) -> InlineKeyboardMarkup:
 
 def build_status_text(settings: dict) -> str:
     return (
-        f"Озвучка через **Silero TTS** (`{SILERO_SPEAKER_MODEL}`).\n"
+        "Озвучка через **Silero TTS (v4_ru)**.\n"
         "Можно ставить ударение знаком `+` перед ударной гласной.\n\n"
         f"Голос: **{SPEAKERS[settings['speaker']]}**\n"
         f"Формат: **{OUTPUT_MODES[settings['output_mode']]}**"
     )
 
 
-def load_silero_model():
-    torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
-    model, _ = silero_tts(
-        language="ru",
-        speaker=SILERO_SPEAKER_MODEL,
-    )
+def _download_and_load_model():
+    # Ограничиваем потоки CPU, чтобы не плодить лишние буферы в RAM
+    torch.set_num_threads(2)
+    if not os.path.exists(MODEL_PATH):
+        logging.info("Скачиваю модель Silero v4_ru.pt...")
+        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+
+    logging.info("Загружаю модель в память...")
+    importer = torch.package.PackageImporter(MODEL_PATH)
+    model = importer.load_pickle("tts_models", "model")
     model.to(torch.device("cpu"))
+    gc.collect()
     return model
 
 
+async def load_model_background():
+    global tts_model, model_loading_error
+    try:
+        tts_model = await asyncio.to_thread(_download_and_load_model)
+        logging.info("Модель Silero успешно загружена и готова к работе!")
+    except Exception as e:
+        model_loading_error = str(e)
+        logging.exception("Ошибка загрузки модели Silero")
+
+
 def _synth_silero_audio(text: str, speaker: str) -> tuple[bytes, str]:
-    """Возвращает (байты_аудио, расширение 'mp3' или 'wav')."""
-    audio_tensor = tts_model.apply_tts(
-        text=text,
-        speaker=speaker,
-        sample_rate=SAMPLE_RATE,
-    )
+    with torch.no_grad():
+        audio_tensor = tts_model.apply_tts(
+            text=text,
+            speaker=speaker,
+            sample_rate=SAMPLE_RATE,
+        )
+        audio_np = audio_tensor.cpu().numpy()
+
     wav_buf = io.BytesIO()
-    sf.write(wav_buf, audio_tensor.cpu().numpy(), SAMPLE_RATE, format="WAV")
+    sf.write(wav_buf, audio_np, SAMPLE_RATE, format="WAV")
     wav_bytes = wav_buf.getvalue()
+    del audio_tensor, audio_np
+    gc.collect()
 
     if not has_ffmpeg:
         return wav_bytes, "wav"
@@ -320,6 +343,13 @@ async def on_reset(callback: CallbackQuery):
 
 @router.message(F.text)
 async def handle_text(message: Message):
+    if model_loading_error:
+        await message.answer(f"❌ Ошибка инициализации модели: {model_loading_error}")
+        return
+    if tts_model is None:
+        await message.answer("⏳ Нейросеть Silero ещё загружается в память, подожди 15–20 секунд и отправь текст снова.")
+        return
+
     chunks = split_text_into_chunks(message.text, MAX_CHUNK_LEN)
     if not chunks:
         return
@@ -386,16 +416,19 @@ async def start_web_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
+    logging.info(f"Веб-сервер запущен на порту {PORT}")
 
 
 async def main():
-    global tts_model
     if not BOT_TOKEN:
         raise ValueError("Не задана переменная окружения BOT_TOKEN!")
 
     init_db(DB_PATH)
+    # 1. Сначала мгновенно открываем порт для Render
     await start_web_server()
-    tts_model = await asyncio.to_thread(load_silero_model)
+    
+    # 2. Запускаем скачивание и загрузку модели в фоне
+    asyncio.create_task(load_model_background())
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
@@ -407,4 +440,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
- 
