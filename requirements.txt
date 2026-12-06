@@ -1,6 +1,6 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.1.0
 aiogram>=3.15.0
-silero>=0.4.1
-torch>=2.0.0
-soundfile>=0.12.1
 aiohttp>=3.10.11
+soundfile>=0.12.1
  
