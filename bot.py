@@ -191,15 +191,14 @@ def get_controls_keyboard(settings: dict, page: int) -> InlineKeyboardMarkup:
 
 def build_status_text(settings: dict) -> str:
     return (
-        "Озвучка через **Silero TTS (v4_ru)**.\n"
-        "Можно ставить ударение знаком `+` перед ударной гласной.\n\n"
-        f"Голос: **{SPEAKERS[settings['speaker']]}**\n"
-        f"Формат: **{OUTPUT_MODES[settings['output_mode']]}**"
+        "Озвучка через Silero TTS (v4_ru).\n"
+        "Можно ставить ударение знаком '+' перед ударной гласной.\n\n"
+        f"Голос: {SPEAKERS[settings['speaker']]}\n"
+        f"Формат: {OUTPUT_MODES[settings['output_mode']]}"
     )
 
 
 def _download_and_load_model():
-    # Ограничиваем потоки CPU, чтобы не плодить лишние буферы в RAM
     torch.set_num_threads(2)
     if not os.path.exists(MODEL_PATH):
         logging.info("Скачиваю модель Silero v4_ru.pt...")
@@ -224,6 +223,7 @@ async def load_model_background():
 
 
 def _synth_silero_audio(text: str, speaker: str) -> tuple[bytes, str]:
+    """Возвращает (байты_аудио, расширение 'mp3' или 'wav')."""
     with torch.no_grad():
         audio_tensor = tts_model.apply_tts(
             text=text,
@@ -271,7 +271,6 @@ async def cmd_start(message: Message):
     await message.answer(
         build_status_text(settings),
         reply_markup=get_controls_keyboard(settings, page),
-        parse_mode="Markdown",
     )
 
 
@@ -306,7 +305,6 @@ async def on_speaker(callback: CallbackQuery):
     await callback.message.edit_text(
         build_status_text(settings),
         reply_markup=get_controls_keyboard(settings, page),
-        parse_mode="Markdown",
     )
     await callback.answer(SPEAKERS[spk])
 
@@ -322,7 +320,6 @@ async def on_cycle_mode(callback: CallbackQuery):
     await callback.message.edit_text(
         build_status_text(settings),
         reply_markup=get_controls_keyboard(settings, page),
-        parse_mode="Markdown",
     )
     await callback.answer(OUTPUT_MODES[settings["output_mode"]])
 
@@ -336,7 +333,6 @@ async def on_reset(callback: CallbackQuery):
     await callback.message.edit_text(
         build_status_text(settings),
         reply_markup=get_controls_keyboard(settings, page),
-        parse_mode="Markdown",
     )
     await callback.answer("Сброшено")
 
@@ -424,10 +420,7 @@ async def main():
         raise ValueError("Не задана переменная окружения BOT_TOKEN!")
 
     init_db(DB_PATH)
-    # 1. Сначала мгновенно открываем порт для Render
     await start_web_server()
-    
-    # 2. Запускаем скачивание и загрузку модели в фоне
     asyncio.create_task(load_model_background())
 
     bot = Bot(token=BOT_TOKEN)
