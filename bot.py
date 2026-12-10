@@ -38,7 +38,7 @@ MODEL_PATH = "v4_ru.pt"
 MODEL_URL = "https://models.silero.ai/models/tts/ru/v4_ru.pt"
 
 # 16000 Гц даёт в 3 раза меньше памяти и вычислений по сравнению с 48000 Гц
-SAMPLE_RATE = 16000
+SAMPLE_RATE = 24000
 # Короткие чанки снижают пиковое потребление RAM при инференсе
 MAX_CHUNK_LEN = 450
 
