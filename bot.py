@@ -228,7 +228,6 @@ def _download_and_load_model():
     gc.collect()
 
     model.to(torch.device("cpu"))
-    model.eval()
 
     # Прогреваем на минимальной фразе
     with torch.inference_mode():
