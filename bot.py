@@ -1,12 +1,20 @@
+import os
+
+# Жёстко ограничиваем потоки и буферы нативного кода ДО импорта torch / numpy
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+os.environ["TORCH_NUM_THREADS"] = "1"
+os.environ["MALLOC_ARENA_MAX"] = "2"
+
 import asyncio
 import gc
 import io
 import logging
-import os
-import shutil
 import sqlite3
-import subprocess
-import tempfile
+import time
 import urllib.request
 from aiohttp import web
 import soundfile as sf
@@ -29,8 +37,10 @@ DB_PATH = os.getenv("DB_PATH", "tts_users.db")
 MODEL_PATH = "v4_ru.pt"
 MODEL_URL = "https://models.silero.ai/models/tts/ru/v4_ru.pt"
 
-SAMPLE_RATE = 48000
-MAX_CHUNK_LEN = 800
+# 16000 Гц даёт в 3 раза меньше памяти и вычислений по сравнению с 48000 Гц
+SAMPLE_RATE = 16000
+# Короткие чанки снижают пиковое потребление RAM при инференсе
+MAX_CHUNK_LEN = 450
 
 SPEAKERS: dict[str, str] = {
     "aidar": "🎙 Айдар (М)",
@@ -59,7 +69,8 @@ DEFAULT_SETTINGS = {
 user_pages: dict[int, int] = {}
 tts_model = None
 model_loading_error = None
-has_ffmpeg = shutil.which("ffmpeg") is not None
+# Очередь/блокировка, чтобы два запроса одновременно не пробили 512 MB RAM
+synth_lock = asyncio.Lock()
 
 router = Router()
 
@@ -78,7 +89,7 @@ def split_text_into_chunks(text: str, max_len: int = MAX_CHUNK_LEN) -> list[str]
         window = remaining[:max_len]
         split_pos = -1
 
-        for sep in ("\n\n", "\n", ". ", "! ", "? ", ".\n", "!\n", "?\n", " "):
+        for sep in ("\n\n", "\n", ". ", "! ", "? ", ".\n", "!\n", "?\n", ", ", " "):
             pos = window.rfind(sep)
             if pos >= max_len // 2 or (sep == " " and pos > 0):
                 split_pos = pos + len(sep)
@@ -191,7 +202,7 @@ def get_controls_keyboard(settings: dict, page: int) -> InlineKeyboardMarkup:
 
 def build_status_text(settings: dict) -> str:
     return (
-        "Озвучка через Silero TTS (v4_ru).\n"
+        "Озвучка через Silero TTS (v4_ru, 16 кГц).\n"
         "Можно ставить ударение знаком '+' перед ударной гласной.\n\n"
         f"Голос: {SPEAKERS[settings['speaker']]}\n"
         f"Формат: {OUTPUT_MODES[settings['output_mode']]}"
@@ -199,7 +210,13 @@ def build_status_text(settings: dict) -> str:
 
 
 def _download_and_load_model():
-    torch.set_num_threads(2)
+    torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
+    torch.set_grad_enabled(False)
+
     if not os.path.exists(MODEL_PATH):
         logging.info("Скачиваю модель Silero v4_ru.pt...")
         urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
@@ -207,7 +224,16 @@ def _download_and_load_model():
     logging.info("Загружаю модель в память...")
     importer = torch.package.PackageImporter(MODEL_PATH)
     model = importer.load_pickle("tts_models", "model")
+    del importer
+    gc.collect()
+
     model.to(torch.device("cpu"))
+    model.eval()
+
+    # Прогреваем на минимальной фразе
+    with torch.inference_mode():
+        warm = model.apply_tts(text="Ок.", speaker="aidar", sample_rate=SAMPLE_RATE)
+        del warm
     gc.collect()
     return model
 
@@ -216,15 +242,16 @@ async def load_model_background():
     global tts_model, model_loading_error
     try:
         tts_model = await asyncio.to_thread(_download_and_load_model)
-        logging.info("Модель Silero успешно загружена и готова к работе!")
+        logging.info("Модель Silero успешно загружена и прогрета!")
     except Exception as e:
         model_loading_error = str(e)
         logging.exception("Ошибка загрузки модели Silero")
 
 
-def _synth_silero_audio(text: str, speaker: str) -> tuple[bytes, str]:
-    """Возвращает (байты_аудио, расширение 'mp3' или 'wav')."""
-    with torch.no_grad():
+def _synth_silero_wav(text: str, speaker: str) -> bytes:
+    t0 = time.monotonic()
+    logging.info(f"Начинаю синтез ({speaker}, len={len(text)}): {text[:30]!r}")
+    with torch.inference_mode():
         audio_tensor = tts_model.apply_tts(
             text=text,
             speaker=speaker,
@@ -233,34 +260,16 @@ def _synth_silero_audio(text: str, speaker: str) -> tuple[bytes, str]:
         audio_np = audio_tensor.cpu().numpy()
 
     wav_buf = io.BytesIO()
-    sf.write(wav_buf, audio_np, SAMPLE_RATE, format="WAV")
+    # PCM_16 в 2 раза легче в памяти и по трафику, чем float32
+    sf.write(wav_buf, audio_np, SAMPLE_RATE, subtype="PCM_16", format="WAV")
     wav_bytes = wav_buf.getvalue()
-    del audio_tensor, audio_np
+
+    wav_buf.close()
+    del audio_tensor, audio_np, wav_buf
     gc.collect()
 
-    if not has_ffmpeg:
-        return wav_bytes, "wav"
-
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as in_f, \
-         tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as out_f:
-        in_path, out_path = in_f.name, out_f.name
-        in_f.write(wav_bytes)
-
-    try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", in_path, "-codec:a", "libmp3lame", "-q:a", "4", out_path],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        with open(out_path, "rb") as f:
-            return f.read(), "mp3"
-    except Exception:
-        return wav_bytes, "wav"
-    finally:
-        for p in (in_path, out_path):
-            if os.path.exists(p):
-                os.remove(p)
+    logging.info(f"Синтез завершён за {time.monotonic() - t0:.2f}s, размер {len(wav_bytes)} байт")
+    return wav_bytes
 
 
 @router.message(CommandStart())
@@ -368,34 +377,43 @@ async def handle_text(message: Message):
     )
 
     try:
-        for idx, chunk in enumerate(chunks, start=1):
-            if total > 1:
-                try:
-                    await status_msg.edit_text(f"🎙 Часть {idx} из {total}...")
-                except Exception:
-                    pass
+        async with synth_lock:
+            for idx, chunk in enumerate(chunks, start=1):
+                if total > 1:
+                    try:
+                        await status_msg.edit_text(f"🎙 Часть {idx} из {total}...")
+                    except Exception:
+                        pass
 
-            audio_bytes, ext = await asyncio.to_thread(_synth_silero_audio, chunk, speaker)
-            is_last = idx == total
-            prefix = f"part{idx}_" if total > 1 else ""
-            part_tag = f" ({idx}/{total})" if total > 1 else ""
-
-            if send_voice:
-                await message.answer_voice(
-                    voice=BufferedInputFile(audio_bytes, filename=f"{prefix}voice.{ext}"),
-                    caption=f"Часть {idx}/{total}" if total > 1 else None,
-                    reply_markup=kb if (is_last and not send_file) else None,
+                wav_bytes = await asyncio.wait_for(
+                    asyncio.to_thread(_synth_silero_wav, chunk, speaker),
+                    timeout=90,
                 )
+                is_last = idx == total
+                prefix = f"part{idx}_" if total > 1 else ""
+                part_tag = f" ({idx}/{total})" if total > 1 else ""
 
-            if send_file:
-                await message.answer_audio(
-                    audio=BufferedInputFile(audio_bytes, filename=f"{prefix}silero.{ext}"),
-                    title=f"{chunk[:35]}{part_tag}",
-                    performer=SPEAKERS[speaker],
-                    reply_markup=kb if is_last else None,
-                )
+                if send_voice:
+                    await message.answer_voice(
+                        voice=BufferedInputFile(wav_bytes, filename=f"{prefix}voice.wav"),
+                        caption=f"Часть {idx}/{total}" if total > 1 else None,
+                        reply_markup=kb if (is_last and not send_file) else None,
+                    )
+
+                if send_file:
+                    await message.answer_audio(
+                        audio=BufferedInputFile(wav_bytes, filename=f"{prefix}silero.wav"),
+                        title=f"{chunk[:35]}{part_tag}",
+                        performer=SPEAKERS[speaker],
+                        reply_markup=kb if is_last else None,
+                    )
+
+                del wav_bytes
+                gc.collect()
 
         await status_msg.delete()
+    except asyncio.TimeoutError:
+        await status_msg.edit_text("⏱ Превышено время ожидания генерации на сервере.")
     except Exception as e:
         logging.exception("Ошибка Silero TTS")
         await status_msg.edit_text(f"Ошибка при озвучке: {e}")
